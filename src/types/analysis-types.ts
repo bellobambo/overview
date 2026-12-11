@@ -54,6 +54,8 @@ export type ReviewCheckStatus = 'completed' | 'not_requested' | 'insufficient_te
 export interface ReviewCheck {
   status: ReviewCheckStatus;
   model?: string;
+  detail?: string;
+  httpStatus?: number;
 }
 
 export interface AnalysisResult {

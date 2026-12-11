@@ -5,15 +5,45 @@ const generative_ai_1 = require("@google/generative-ai");
 const object = (value) => typeof value === 'object' && value !== null && !Array.isArray(value);
 const string = (value) => typeof value === 'string' ? value.trim() : '';
 const validScore = (value) => typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 100;
-function providerStatus(error) {
-    const status = object(error) ? Number(error.status) : 0;
-    if (status === 401 || status === 403)
-        return 'access_denied';
-    if (status === 404)
-        return 'model_unavailable';
-    if (status === 429)
-        return 'rate_limited';
-    return 'provider_error';
+function providerFailure(error, model) {
+    const info = object(error) ? error : {};
+    const httpStatus = typeof info.status === 'number' && Number.isInteger(info.status) &&
+        info.status >= 400 && info.status <= 599 ? info.status : undefined;
+    const check = { model, httpStatus };
+    const message = string(info.message);
+    // Google errors can contain the submitted text, request URL or project identifiers.
+    // Only return predefined explanations and the HTTP status actually received.
+    const reasons = Array.isArray(info.errorDetails) ? info.errorDetails.filter(object).map(item => item.reason) : [];
+    if (httpStatus !== undefined) {
+        if (reasons.includes('API_KEY_INVALID') || reasons.includes('API_KEY_EXPIRED') ||
+            /api key (?:not valid|has expired|expired|was reported as leaked)|invalid api key/i.test(message)) {
+            return { ...check, status: 'access_denied', detail: 'Google rejected the Gemini API key configured on the backend.' };
+        }
+        if (reasons.includes('SERVICE_DISABLED')) {
+            return { ...check, status: 'access_denied', detail: 'The Gemini API is disabled for the backend key’s Google project.' };
+        }
+        if (/user location is not supported/i.test(message)) {
+            return { ...check, status: 'access_denied', detail: 'Google rejected requests from the backend’s location.' };
+        }
+        if (httpStatus === 401 || httpStatus === 403)
+            return { ...check, status: 'access_denied', detail: 'Google denied the backend access to this model.' };
+        if (httpStatus === 404)
+            return { ...check, status: 'model_unavailable' };
+        if (httpStatus === 429)
+            return { ...check, status: 'rate_limited' };
+        return { ...check, status: 'provider_error', detail: httpStatus >= 500
+                ? 'Google returned a server error.' : 'Google rejected the review request.' };
+    }
+    if (error instanceof generative_ai_1.GoogleGenerativeAIAbortError || info.name === 'AbortError' || info.name === 'TimeoutError') {
+        return { ...check, status: 'provider_error', detail: 'The backend timed out waiting for Google.' };
+    }
+    if (error instanceof generative_ai_1.GoogleGenerativeAIResponseError) {
+        return { ...check, status: 'invalid_response', detail: 'Google returned a response without usable text for this check.' };
+    }
+    if (/error fetching from|fetch failed|network error/i.test(message)) {
+        return { ...check, status: 'provider_error', detail: 'The backend could not obtain an HTTP response from Google.' };
+    }
+    return { ...check, status: 'provider_error', detail: 'The Gemini client failed without reporting an HTTP status.' };
 }
 async function inspect(pass, prompt, parse) {
     const key = process.env.GEMINI_API_KEY?.trim();
@@ -32,16 +62,18 @@ async function inspect(pass, prompt, parse) {
             response = (await client.generateContent(prompt, { timeout: 30000 })).response.text();
         }
         catch (error) {
-            check = { status: providerStatus(error), model };
+            check = providerFailure(error, model);
             console.warn('[AnalysisEngine] Text review unavailable', { pass, ...check });
-            if (check.status === 'access_denied')
+            if (check.status === 'access_denied' || check.status === 'invalid_response')
                 break;
             continue;
         }
         try {
             const value = parse(JSON.parse(response.trim().replace(/^\x60\x60\x60(?:json)?\s*|\s*\x60\x60\x60$/gi, '')));
-            if (value)
+            if (value) {
+                console.info('[AnalysisEngine] Text review completed', { pass, model });
                 return { check: { status: 'completed', model }, value };
+            }
         }
         catch { /* Bad JSON or an unusable assessment. */ }
         check = { status: 'invalid_response', model };

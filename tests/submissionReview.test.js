@@ -2,7 +2,8 @@ const assert = require('node:assert/strict');
 const test = require('node:test');
 const { once } = require('node:events');
 const express = require('express');
-const { GoogleGenerativeAI } = require('@google/generative-ai');
+const { GoogleGenerativeAI, GoogleGenerativeAIAbortError, GoogleGenerativeAIFetchError,
+  GoogleGenerativeAIResponseError } = require('@google/generative-ai');
 const originalFetch = globalThis.fetch;
 globalThis.fetch = (input, init) => {
   const url = new URL(input.url ?? input);
@@ -34,6 +35,7 @@ GoogleGenerativeAI.prototype.getGenerativeModel = function({model}) {
   return {generateContent: async prompt => {
     const segment = prompt.includes('\nPASSAGES\n');
     calls.push({part:segment?'passages':'essay', model});
+    if (mode instanceof Error) throw mode;
     if (mode==='failure' || (mode==='partial' && !segment)) throw Object.assign(new Error('fixture model unavailable'),{status:404});
     if (mode === 'invalid') return {response:{text:()=>'{bad json'}};
     if (mode === 'fallback' && model === 'test-primary') throw Object.assign(new Error('busy'), {status:429});
@@ -138,5 +140,26 @@ test('submission review uses captured edits and reports the outcome of each text
     const fallback = await review(blocks, 'fallback');
     assert.equal(fallback.textChecks.document.model, 'test-fallback');
     assert.equal(fallback.textChecks.passages.status, 'completed');
+  });
+  await t.test('provider diagnostics distinguish Google responses from transport failures and omit raw error data', async () => {
+    const privateText = 'fixture-private-provider-detail';
+    const cases = [
+      [new GoogleGenerativeAIFetchError(privateText, 400, 'Bad Request', [{reason:'API_KEY_INVALID'}]), 'access_denied', 400, /API key/, 2],
+      [new GoogleGenerativeAIFetchError(privateText, 503, 'Unavailable'), 'provider_error', 503, /server error/, 4],
+      [new GoogleGenerativeAIAbortError(privateText), 'provider_error', undefined, /timed out/, 4],
+      [new Error('Error fetching from the provider: fetch failed. ' + privateText), 'provider_error', undefined, /HTTP response/, 4],
+      [new GoogleGenerativeAIResponseError(privateText, {}), 'invalid_response', undefined, /without usable text/, 2],
+    ];
+    for (const [error, status, httpStatus, reason, attempts] of cases) {
+      const result = await review(blocks, error);
+      assert.equal(calls.length, attempts);
+      for (const check of Object.values(result.textChecks)) {
+        assert.equal(check.status, status);
+        assert.equal(check.httpStatus, httpStatus);
+        assert.match(check.detail, reason);
+        assert.equal(check.model, attempts === 2 ? 'test-primary' : 'test-fallback');
+      }
+      assert.ok(!JSON.stringify(result).includes(privateText));
+    }
   });
 });
