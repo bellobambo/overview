@@ -1,5 +1,5 @@
 import express, { Request, Response } from 'express';
-import supabase from '../supabaseClient';
+import supabase, { createRequestAuth } from '../supabaseClient';
 import { authenticate } from '../middleware/auth';
 import { sendError, sendSuccess, validateRequiredFields } from '../utils/apiResponse';
 import type { UserRole } from '../types/database';
@@ -22,7 +22,7 @@ router.post('/signup', async (req: Request, res: Response) => {
     }
 
     // 1. Create the user in Supabase Auth (stores role & full_name in user_metadata)
-    const { data: authData, error: authError } = await supabase.auth.signUp({
+    const { data: authData, error: authError } = await createRequestAuth().signUp({
         email,
         password,
         options: {
@@ -37,13 +37,13 @@ router.post('/signup', async (req: Request, res: Response) => {
     // 2. Create the matching profile row
     const { error: profileError } = await supabase
         .from('profiles')
-        .insert({
+        .upsert({
             id: authData.user.id,
             full_name,
             role: normalizedRole,
             class_ids: [],
             school_id: null
-        });
+        }, { onConflict: 'id', ignoreDuplicates: true });
 
     if (profileError) {
         console.error('Profile creation failed (trigger may handle it):', profileError.message);
@@ -78,7 +78,7 @@ router.post('/signin', async (req: Request, res: Response) => {
         return sendError(res, 400, `Missing required fields: ${missing.join(', ')}.`);
     }
 
-    const { data, error } = await supabase.auth.signInWithPassword({
+    const { data, error } = await createRequestAuth().signInWithPassword({
         email,
         password
     });
@@ -112,7 +112,7 @@ router.post('/refresh', async (req: Request, res: Response) => {
         return sendError(res, 400, 'refresh_token is required.');
     }
 
-    const { data, error } = await supabase.auth.refreshSession({ refresh_token });
+    const { data, error } = await createRequestAuth().refreshSession({ refresh_token });
 
     if (error || !data.session) {
         return sendError(res, 401, 'Session expired. Please sign in again.', undefined, error?.message);
@@ -133,19 +133,8 @@ router.post('/refresh', async (req: Request, res: Response) => {
 router.post('/signout', authenticate, async (req: Request, res: Response) => {
     const token = req.headers.authorization!.slice('Bearer '.length).trim();
 
-    try {
-        const response = await fetch(`${process.env.SUPABASE_URL}/auth/v1/logout`, {
-            method: 'POST',
-            headers: {
-                'Authorization': `Bearer ${token}`,
-                'apikey': process.env.SUPABASE_SERVICE_ROLE_KEY!
-            }
-        });
-
-        if (!response.ok) {
-            return sendError(res, 500, 'Unable to sign out. Please try again later.');
-        }
-    } catch {
+    const { error } = await createRequestAuth().admin.signOut(token, 'global');
+    if (error) {
         return sendError(res, 500, 'Unable to sign out. Please try again later.');
     }
 

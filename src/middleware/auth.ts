@@ -1,70 +1,62 @@
 import { Request, Response, NextFunction } from 'express';
-import supabase from '../supabaseClient';
+import type { User } from '@supabase/supabase-js';
+import supabase, { createRequestAuth } from '../supabaseClient';
+import type { UserRole } from '../types/database';
 import { sendError } from '../utils/apiResponse';
+
+async function loadProfileRole(user: User) {
+    const readRole = () => supabase.from('profiles').select('role').eq('id', user.id)
+        .maybeSingle<{ role: UserRole | null }>();
+    const profile = await readRole();
+    if (profile.error || profile.data) return profile;
+
+    // Only server-managed metadata may restore a missing authorization record.
+    const role = user.app_metadata?.role;
+    if (role !== 'teacher' && role !== 'student') return profile;
+    const { error } = await supabase.from('profiles').upsert({
+        id: user.id,
+        role,
+        full_name: user.user_metadata?.full_name ?? null,
+    }, { onConflict: 'id', ignoreDuplicates: true });
+    if (error) return { data: null, error };
+    return readRole(); // Another request may already have created the authoritative row.
+}
 
 export async function authenticate(req: Request, res: Response, next: NextFunction) {
     try {
-    const authHeader = req.headers.authorization;
-    if (!authHeader || !authHeader.startsWith('Bearer ')) {
-        return sendError(res, 401, 'Authentication required. Please provide a valid bearer token.', undefined, 'Authorization header missing or malformed');
-    }
-
-    const token = authHeader.slice('Bearer '.length).trim();
-    if (!token) {
-        return sendError(res, 401, 'Authentication failed. The access token is empty.', undefined, 'Authorization token is empty');
-    }
-
-    const { data, error } = await supabase.auth.getUser(token);
-    if (error || !data?.user) {
-        return sendError(res, 401, 'Authentication failed. Your session may have expired.', undefined, 'Invalid or expired access token');
-    }
-
-    let { data: profileData, error: profileError } = await supabase
-        .from('profiles')
-        .select('role')
-        .eq('id', data.user.id)
-        .maybeSingle();
-
-    let userRole = profileData?.role;
-
-    if (!userRole) {
-        // Self-heal: check if role is present in Supabase Auth user_metadata
-        const metaRole = (data.user.user_metadata as any)?.role;
-        const metaFullName = (data.user.user_metadata as any)?.full_name || null;
-        if (metaRole && (metaRole === 'teacher' || metaRole === 'student')) {
-            console.log(`[Auth] Auto-healing missing profile for user ${data.user.id} with role ${metaRole}...`);
-            const { data: healedProfile, error: healError } = await supabase
-                .from('profiles')
-                .upsert({
-                    id: data.user.id,
-                    role: metaRole,
-                    full_name: metaFullName,
-                    class_ids: []
-                })
-                .select('role')
-                .single();
-            if (!healError && healedProfile?.role) {
-                userRole = healedProfile.role;
-            } else if (healError) {
-                console.error('[Auth] Profile self-healing failed:', healError.message);
-            }
+        const authHeader = req.headers.authorization;
+        if (!authHeader || !authHeader.startsWith('Bearer ')) {
+            return sendError(res, 401, 'Authentication required. Please provide a valid bearer token.', undefined, 'Authorization header missing or malformed');
         }
-    }
 
-    if (!userRole) {
-        return sendError(res, 403, 'Your account profile is incomplete. Please contact support.', undefined, profileError?.message);
-    }
+        const token = authHeader.slice('Bearer '.length).trim();
+        if (!token) {
+            return sendError(res, 401, 'Authentication failed. The access token is empty.', undefined, 'Authorization token is empty');
+        }
 
-    req.user = {
-        id: data.user.id,
-        email: data.user.email ?? undefined,
-        user_metadata: {
-            ...(data.user.user_metadata as Express.UserMetadata | undefined),
-            role: userRole
-        },
-        role: userRole
-    };
-    next();
+        const { data, error } = await createRequestAuth().getUser(token);
+        if (error || !data?.user) {
+            return sendError(res, 401, 'Authentication failed. Your session may have expired.', undefined, 'Invalid or expired access token');
+        }
+
+        const profile = await loadProfileRole(data.user);
+        if (profile.error) {
+            console.error('Profile lookup failed', { code: profile.error.code });
+            return sendError(res, 500, 'The server could not load your profile. Please try again later.');
+        }
+
+        const userRole = profile.data?.role;
+        if (!userRole) {
+            return sendError(res, 403, 'Your account profile is incomplete. Please contact support.');
+        }
+
+        req.user = {
+            id: data.user.id,
+            email: data.user.email ?? undefined,
+            user_metadata: { ...data.user.user_metadata, role: userRole },
+            role: userRole,
+        };
+        next();
     } catch (error) {
         next(error);
     }

@@ -1,24 +1,41 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
+exports.createRequestAuth = createRequestAuth;
 const supabase_js_1 = require("@supabase/supabase-js");
-const supabaseUrl = process.env.SUPABASE_URL;
-// Guard against environment key misconfiguration:
-// If SUPABASE_SECRET_KEY is present and starts with 'sb_secret_', or if SUPABASE_SERVICE_ROLE_KEY
-// was inadvertently assigned the client publishable key (starts with 'sb_publishable_'), prefer the secret key.
-let serviceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
-if (process.env.SUPABASE_SECRET_KEY?.startsWith('sb_secret_')) {
-    serviceRoleKey = process.env.SUPABASE_SECRET_KEY;
+function isServiceKey(key) {
+    if (!key)
+        return false;
+    if (key.startsWith('sb_secret_'))
+        return true;
+    const parts = key.split('.');
+    if (parts.length !== 3)
+        return false;
+    try {
+        // This only catches a misconfigured environment. Supabase validates the key.
+        return JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8')).role === 'service_role';
+    }
+    catch {
+        return false;
+    }
 }
-else if (serviceRoleKey?.startsWith('sb_publishable_') && process.env.SUPABASE_SECRET_KEY) {
-    serviceRoleKey = process.env.SUPABASE_SECRET_KEY;
+function readConfig() {
+    const url = process.env.SUPABASE_URL?.trim();
+    const serviceKey = [process.env.SUPABASE_SECRET_KEY, process.env.SUPABASE_SERVICE_ROLE_KEY]
+        .map(key => key?.trim())
+        .find(isServiceKey);
+    if (!url || !serviceKey) {
+        throw new Error('Set SUPABASE_URL and a server secret or legacy service_role key for the same project.');
+    }
+    const authKey = process.env.SUPABASE_PUBLISHABLE_KEY?.trim() || process.env.SUPABASE_ANON_KEY?.trim() || serviceKey;
+    return { url, serviceKey, authKey };
 }
-else if (!serviceRoleKey && process.env.SUPABASE_SECRET_KEY) {
-    serviceRoleKey = process.env.SUPABASE_SECRET_KEY;
+const { url, serviceKey, authKey } = readConfig();
+// With no user access token the SDK sends the configured server key for table requests.
+// Supplying accessToken also disables the session-changing Auth API on this client.
+const database = (0, supabase_js_1.createClient)(url, serviceKey, { accessToken: async () => null });
+function createRequestAuth() {
+    return (0, supabase_js_1.createClient)(url, authKey, {
+        auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false },
+    }).auth;
 }
-if (!supabaseUrl || !serviceRoleKey) {
-    throw new Error('SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY must be set in environment');
-}
-const supabase = (0, supabase_js_1.createClient)(supabaseUrl, serviceRoleKey, {
-    auth: { persistSession: false }
-});
-exports.default = supabase;
+exports.default = database;
