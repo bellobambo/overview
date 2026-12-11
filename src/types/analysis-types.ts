@@ -32,6 +32,8 @@ export interface SegmentAnalysis {
   aiProbability: number;     // 0–100 (Likelihood this specific segment is AI)
   riskTags: string[];
   tooltipExplanation: string;
+  excerpt?: string;
+  eventRange?: [number, number];
   docPosFrom: number;
   docPosTo: number;
   linguisticEvidence?: string;
@@ -46,13 +48,22 @@ export interface SegmentAnalysis {
   };
 }
 
+export type ReviewCheckStatus = 'completed' | 'not_requested' | 'insufficient_text' | 'not_configured'
+  | 'rate_limited' | 'access_denied' | 'model_unavailable' | 'provider_error' | 'invalid_response';
+
+export interface ReviewCheck {
+  status: ReviewCheckStatus;
+  model?: string;
+}
+
 export interface AnalysisResult {
+  textChecks?: { passages: ReviewCheck; document: ReviewCheck };
   aiLikelihood: number;          // 0-100: The primary unified score teachers need
   aiLikelihoodVerdict: AiRiskLevel;
   aiLikelihoodSummary: string;   // Human-readable summary of how the score was determined
   hasDeepAnalysis: boolean;      // True if LLM segment analysis was completed
   hasDocumentAnalysis: boolean;  // True if full-document linguistic analysis was completed
-  assessmentStatus: 'complete' | 'behavioral_only' | 'insufficient_data';
+  assessmentStatus: 'complete' | 'partial' | 'behavioral_only' | 'insufficient_data';
   confidence: 'low' | 'medium' | 'high';
   limitations: string[];
   policyContext?: {
@@ -68,6 +79,8 @@ export interface AnalysisResult {
   textForensics?: {
     score: number;               // 0-100: Text-only AI concern (independent of behavioral data)
     verdict: string;             // human | likely_human | mixed | likely_ai | ai_generated
+    observations?: { excerpt: string; observation: string }[];
+    confidence?: 'low' | 'medium' | 'high';
     evidence: string[];          // Specific linguistic observations with quoted examples
     summary: string;             // 1-2 sentence assessment
   };
@@ -88,7 +101,7 @@ export interface BatchAnalysisItem {
   submissionId: string;
   aiLikelihood: number | null;
   aiLikelihoodVerdict: AiRiskLevel | 'not_assessed';
-  assessmentStatus: 'complete' | 'behavioral_only' | 'insufficient_data' | 'failed';
+  assessmentStatus: 'complete' | 'partial' | 'behavioral_only' | 'insufficient_data' | 'failed';
   confidence: 'low' | 'medium' | 'high';
   reviewRecommended: boolean;
   threshold: number;
